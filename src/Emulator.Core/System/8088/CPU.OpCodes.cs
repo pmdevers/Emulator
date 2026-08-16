@@ -777,28 +777,36 @@ public partial class CPU
         {
             sbyte offset = (sbyte)Decoder.FetchByte();
             Registers.CX--;
-            if (Registers.CX != 0 && !Registers.HasFlag(CpuFlags.Zero))
+            bool taken = Registers.CX != 0 && !Registers.HasFlag(CpuFlags.Zero);
+            if (taken)
                 Registers.IP = (ushort)(Registers.IP + offset);
+            SetInstructionCycles(taken ? 19UL : 5UL);
         };
         _opcodeTable[0xE1] = () => // LOOPZ / LOOPE rel8
         {
             sbyte offset = (sbyte)Decoder.FetchByte();
             Registers.CX--;
-            if (Registers.CX != 0 && Registers.HasFlag(CpuFlags.Zero))
+            bool taken = Registers.CX != 0 && Registers.HasFlag(CpuFlags.Zero);
+            if (taken)
                 Registers.IP = (ushort)(Registers.IP + offset);
+            SetInstructionCycles(taken ? 19UL : 5UL);
         };
         _opcodeTable[0xE2] = () => // LOOP rel8
         {
             sbyte offset = (sbyte)Decoder.FetchByte();
             Registers.CX--;
-            if (Registers.CX != 0)
+            bool taken = Registers.CX != 0;
+            if (taken)
                 Registers.IP = (ushort)(Registers.IP + offset);
+            SetInstructionCycles(taken ? 17UL : 5UL);
         };
         _opcodeTable[0xE3] = () => // JCXZ rel8
         {
             sbyte offset = (sbyte)Decoder.FetchByte();
-            if (Registers.CX == 0)
+            bool taken = Registers.CX == 0;
+            if (taken)
                 Registers.IP = (ushort)(Registers.IP + offset);
+            SetInstructionCycles(taken ? 18UL : 6UL);
         };
 
         // -------------------------------------------------------------

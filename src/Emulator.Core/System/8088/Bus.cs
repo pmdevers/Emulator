@@ -9,6 +9,21 @@ public class Bus : IBus
     private readonly Dictionary<ushort, Func<byte>> _ioReadHooks = new();
     private readonly Dictionary<ushort, Action<byte>> _ioWriteHooks = new();
 
+    public bool TraceIoReads { get; set; }
+    public bool TraceIoWrites { get; set; }
+    public HashSet<ushort> TracedIoPorts { get; } = [];
+    public Action<string>? IoTraceSink { get; set; } = global::System.Console.WriteLine;
+
+    public bool TraceIvt08Writes { get; set; }
+    public Action<string>? MemTraceSink { get; set; } = global::System.Console.WriteLine;
+
+    private bool ShouldTraceIoPort(ushort port) => TracedIoPorts.Count == 0 || TracedIoPorts.Contains(port);
+
+    private void TraceIo(string line)
+    {
+        IoTraceSink?.Invoke(line);
+    }
+
     public byte ReadByte(uint physicalAddress)
     {
         physicalAddress &= 0xFFFFF; // 20-bit address bus wrap
@@ -19,6 +34,9 @@ public class Bus : IBus
     {
         physicalAddress &= 0xFFFFF;
         _ram[physicalAddress] = value;
+
+        if (TraceIvt08Writes && physicalAddress >= 0x20 && physicalAddress <= 0x23)
+            MemTraceSink?.Invoke($"MEM[{physicalAddress:X5}h] <= {value:X2}h");
     }
 
     public ushort ReadWord(uint physicalAddress)
@@ -36,15 +54,24 @@ public class Bus : IBus
 
     public byte InPort(ushort port)
     {
-        return _ioReadHooks.TryGetValue(port, out var hook) ? hook() : (byte)0xFF;
+        bool handled = _ioReadHooks.TryGetValue(port, out var hook);
+        byte value = handled ? hook!() : (byte)0xFF;
+
+        if (TraceIoReads && ShouldTraceIoPort(port))
+            TraceIo($"IN  {port:X4}h => {value:X2}h{(handled ? "" : " (unhandled)")}");
+
+        return value;
     }
 
     public void OutPort(ushort port, byte value)
     {
-        if (_ioWriteHooks.TryGetValue(port, out var hook))
-        {
-            hook(value);
-        }
+        bool handled = _ioWriteHooks.TryGetValue(port, out var hook);
+
+        if (TraceIoWrites && ShouldTraceIoPort(port))
+            TraceIo($"OUT {port:X4}h <= {value:X2}h{(handled ? "" : " (unhandled)")}");
+
+        if (handled)
+            hook!(value);
     }
 
     public void RegisterIoRead(ushort port, Func<byte> hook) => _ioReadHooks[port] = hook;

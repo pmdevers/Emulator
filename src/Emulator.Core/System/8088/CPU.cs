@@ -9,9 +9,11 @@ public partial class CPU
 
     public bool IsHalted { get; set; }
     public ulong CycleCount { get; private set; }
+    public ulong LastInstructionCycles { get; private set; }
 
     private ushort? _segmentOverride;
     private readonly Action[] _opcodeTable = new Action[256];
+    private ulong _instructionCycleOverride;
 
     // Thread-safe hardware interrupt request queue
     private readonly Queue<byte> _pendingInterrupts = new();
@@ -46,21 +48,55 @@ public partial class CPU
     /// </summary>
     public Thread StartAsync(
         Action? onTick = null,
+        Action<ulong>? onInstruction = null,
         Action? onStep = null,
         int stepInterval = 512,
-        Func<bool>? shouldStop = null)
+        Func<bool>? shouldStop = null,
+        double? targetCyclesPerSecond = null,
+        ulong cyclesPerInstruction = 1)
     {
         var thread = new Thread(() =>
         {
             ulong count = 0;
+            ulong throttleCycleBudget = 0;
+            ulong throttleCounter = 0;
+            var stopwatch = global::System.Diagnostics.Stopwatch.StartNew();
+
             try
             {
                 while (!IsHalted && (shouldStop == null || !shouldStop()))
                 {
+                    ulong beforeCycles = CycleCount;
                     onTick?.Invoke();
+
+                    Step();
+
+                    ulong executedCycles = CycleCount - beforeCycles;
+                    onInstruction?.Invoke(executedCycles);
+
                     if (onStep != null && (++count & (ulong)(stepInterval - 1)) == 0)
                         onStep.Invoke();
-                    Step();
+
+                    if (targetCyclesPerSecond.HasValue)
+                    {
+                        throttleCycleBudget += executedCycles == 0 ? cyclesPerInstruction : executedCycles;
+
+                        if ((++throttleCounter & 0x3FFUL) == 0)
+                        {
+                            double expectedSeconds = throttleCycleBudget / targetCyclesPerSecond.Value;
+                            double remainingSeconds = expectedSeconds - stopwatch.Elapsed.TotalSeconds;
+
+                            if (remainingSeconds > 0)
+                            {
+                                int sleepMs = (int)(remainingSeconds * 1000) - 1;
+                                if (sleepMs > 0)
+                                    Thread.Sleep(sleepMs);
+
+                                while (stopwatch.Elapsed.TotalSeconds < expectedSeconds)
+                                    Thread.SpinWait(64);
+                            }
+                        }
+                    }
                 }
             }
             catch (Exception ex)
@@ -127,6 +163,37 @@ public partial class CPU
         }
     }
 
+    public void Reset()
+    {
+        // Real-mode reset vector
+        Registers.CS = 0xFFFF;
+        Registers.IP = 0x0000;
+
+        // Initialize visible state to deterministic power-on defaults
+        Registers.AX = 0;
+        Registers.BX = 0;
+        Registers.CX = 0;
+        Registers.DX = 0;
+        Registers.SI = 0;
+        Registers.DI = 0;
+        Registers.BP = 0;
+        Registers.SP = 0;
+        Registers.DS = 0;
+        Registers.ES = 0;
+        Registers.SS = 0;
+        Registers.Flags = CpuFlags.Reserved1;
+
+        _segmentOverride = null;
+        _repPrefix = null;
+
+        lock (_interruptLock)
+            _pendingInterrupts.Clear();
+
+        CycleCount = 0;
+        LastError = null;
+        IsHalted = false;
+    }
+
     public void RegisterInterruptHandler(byte vector, Func<bool> handler)
     {
         _interruptHandlers[vector] = handler;
@@ -172,9 +239,42 @@ public partial class CPU
         Action handler = _opcodeTable[opcode]
             ?? throw Error.OpCodeNotImplemented(opcode);
 
+        _instructionCycleOverride = 0;
         handler.Invoke();
-        CycleCount++;
+
+        ulong cycles = _instructionCycleOverride != 0
+            ? _instructionCycleOverride
+            : GetDefaultOpcodeCycles((byte)opcode);
+
+        LastInstructionCycles = cycles;
+        CycleCount += cycles;
     }
+
+    private void SetInstructionCycles(ulong cycles)
+    {
+        _instructionCycleOverride = cycles;
+    }
+
+    private static ulong GetDefaultOpcodeCycles(byte opcode) => opcode switch
+    {
+        // 8088 timing-critical flow/control opcodes used heavily during POST
+        >= 0x70 and <= 0x7F => 4, // Jcc not-taken base; taken branches override dynamically
+        0xE0 => 5, // LOOPNZ base; taken overrides
+        0xE1 => 5, // LOOPZ base; taken overrides
+        0xE2 => 5, // LOOP base; taken overrides
+        0xE3 => 6, // JCXZ base; taken overrides
+        0xEB => 15, // JMP short
+        0xE9 => 15, // JMP near
+        0xE8 => 19, // CALL near
+        0xC3 => 16, // RET near
+
+        // Immediate I/O often used by BIOS tests
+        0xE4 or 0xE5 or 0xE6 or 0xE7 => 10,
+        0xEC or 0xED or 0xEE or 0xEF => 8,
+
+        // Conservative baseline fallback until full per-opcode cycle table is added
+        _ => 4
+    };
 
 
     private void InitializeOpcodeTable()

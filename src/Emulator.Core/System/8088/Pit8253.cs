@@ -59,6 +59,18 @@ public class Pit8253
         bus.RegisterIoRead(0x42, () => ReadChannel(2));
     }
 
+    /// <summary>
+    /// Sets the gate pin state for a specific channel.
+    /// (e.g., Channel 2 Gate driven by Port 0x61 bit 0).
+    /// </summary>
+    public void SetGate(int channel, bool gate)
+    {
+        if (channel >= 0 && channel < 3)
+        {
+            _channels[channel].Gate = gate;
+        }
+    }
+
     // ── I/O Handlers ─────────────────────────────────────────────────────────
 
     public void WriteChannel(int channel, byte value) => _channels[channel].Write(value);
@@ -133,13 +145,38 @@ internal class PitChannel
     private int _latchedValue;
     private bool _readHigh;
 
-    /// <summary>Actual output pin state (reflected on Port 0x61 bit 5 for Channel 2)</summary>
+    private bool _gate = true;
+
+    /// <summary>Gate control pin state (when false, counter freezes)</summary>
+    public bool Gate
+    {
+        get => _gate;
+        set
+        {
+            _gate = value;
+            // In Mode 3, setting Gate LOW forces OUT HIGH immediately
+            if (!_gate && _mode == 3)
+            {
+                Out = true;
+            }
+        }
+    }
+
+
+
+    /// <summary>Actual output pin state</summary>
     public bool Out { get; private set; }
 
     public void Configure(int rl, int mode, bool bcd)
     {
         _rl = rl;
-        _mode = mode & 0x03; // Modes 6 & 7 alias to 2 & 3
+        // Aliases modes 6 and 7 to 2 and 3
+        _mode = (mode & 0x07) switch
+        {
+            6 => 2,
+            7 => 3,
+            var m => m
+        };
         _bcd = bcd;
         _waitingForMsb = false;
         _readHigh = false;
@@ -196,7 +233,6 @@ internal class PitChannel
         _counter = (_reloadValue == 0) ? 0x10000 : _reloadValue;
         _mode0Fired = false;
 
-        // Mode 0 output pin drops LOW as soon as a new counter value is loaded
         if (_mode == 0)
             Out = false;
     }
@@ -235,39 +271,56 @@ internal class PitChannel
 
     /// <summary>
     /// Decrement counter by one PIT clock tick.
-    /// Returns true when output line transitions / fires.
+    /// Returns true when output line transitions or fires.
     /// </summary>
     public bool Tick()
     {
-        if (!_configured || _waitingForMsb)
+        if (!_configured || _waitingForMsb || !Gate)
             return false;
 
-        // Mode 0: Interrupt / Signal on Terminal Count
-        if (_mode == 0)
+        switch (_mode)
         {
-            if (_mode0Fired)
+            case 0: // Interrupt on Terminal Count
+                _counter--;
+                if (_counter < 0) _counter = 0xFFFF;
+                if (_counter == 0 && !_mode0Fired)
+                {
+                    _mode0Fired = true;
+                    Out = true;
+                    return true;
+                }
                 return false;
 
-            _counter--;
-            if (_counter <= 0)
-            {
-                _counter = 0;
-                _mode0Fired = true;
-                Out = true; // Output goes HIGH on terminal count!
-                return true;
-            }
-            return false;
-        }
+            case 2: // Rate Generator
+                _counter--;
+                if (_counter <= 1)
+                {
+                    Out = false;
+                    Reload();
+                    return true;
+                }
+                Out = true;
+                return false;
 
-        // Modes 2 & 3: Periodic Rate / Square Wave Generator
-        _counter--;
-        if (_counter <= 0)
-        {
-            Reload();
-            Out = !Out;
-            return true;
-        }
+            case 3: // Square Wave Generator
+                    // Mode 3 decrements by 2 on each clock tick
+                _counter -= 2;
+                if (_counter <= 0)
+                {
+                    Reload();
+                    Out = !Out;
+                    return true;
+                }
+                return false;
 
-        return false;
+            default:
+                _counter--;
+                if (_counter <= 0)
+                {
+                    Reload();
+                    return true;
+                }
+                return false;
+        }
     }
 }

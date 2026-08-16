@@ -16,11 +16,6 @@ namespace Emulator.System._8088;
 /// After init:
 ///   OCW1 (port 0x21) → IRQ mask register (1 = masked)
 ///   OCW2 (port 0x20) → EOI commands
-///
-/// GLaBIOS uses:
-///   ICW1 = 0x13 (edge, single, ICW4 needed)
-///   ICW2 = 0x08 (vectors 0x08–0x0F for IRQ0–7)
-///   ICW4 = 0x09 (8086 mode, auto-EOI)
 /// </summary>
 public class Pic8259
 {
@@ -29,17 +24,21 @@ public class Pic8259
     private InitStep _initStep = InitStep.Idle;
 
     private byte _icw1;
-    private byte _vectorBase;   // ICW2: upper 5 bits define INT 0x08..0x0F
+    private byte _vectorBase = 0x08;   // Default PC/XT mapping: IRQ0..7 -> INT 08h..0Fh
     private byte _icw4;
 
     private bool _needsIcw4;
     private bool _single;       // true = no ICW3
 
     // ── Runtime registers ─────────────────────────────────────────────────────
-    private byte _imr;          // interrupt mask register (OCW1) — 1 = masked
+    private byte _imr = 0xFF;          // interrupt mask register (OCW1) — 1 = masked
     private byte _isr;          // in-service register
     private byte _irr;          // interrupt request register
     private bool _autoEoi;      // from ICW4 bit 1
+
+    // Compatibility: some BIOS POST timer stubs return with IRET only (no explicit EOI).
+    // Keep IRQ0 flowing in that phase by auto-clearing in-service for IRQ0 acknowledges.
+    public bool TimerIrq0AutoEoiCompat { get; set; } = true;
 
     // ── Read mode (OCW3) ──────────────────────────────────────────────────────
     private bool _readIsr;      // false = read IRR, true = read ISR
@@ -63,9 +62,10 @@ public class Pic8259
             _icw1 = value;
             _needsIcw4 = (value & 0x01) != 0;
             _single = (value & 0x02) != 0;
-            _imr = 0;
+            _imr = 0xFF;
             _isr = 0;
             _irr = 0;
+            _autoEoi = false; // Reset Auto-EOI on initialisation
             _initStep = InitStep.WaitIcw2;
             return;
         }
@@ -165,7 +165,21 @@ public class Pic8259
     /// </summary>
     public void RaiseIrq(int irq)
     {
-        _irr |= (byte)(1 << irq);
+        if (irq >= 0 && irq < 8)
+        {
+            _irr |= (byte)(1 << irq);
+        }
+    }
+
+    /// <summary>
+    /// De-assert an IRQ line (0–7).
+    /// </summary>
+    public void LowerIrq(int irq)
+    {
+        if (irq >= 0 && irq < 8)
+        {
+            _irr &= (byte)~(1 << irq);
+        }
     }
 
     /// <summary>True if at least one unmasked, eligible IRQ is pending.</summary>
@@ -198,10 +212,21 @@ public class Pic8259
 
             _irr &= (byte)~bit;
             if (!_autoEoi)
-                _isr |= (byte)bit;
+            {
+                if (TimerIrq0AutoEoiCompat && i == 0)
+                {
+                    _isr &= (byte)~bit;
+                }
+                else
+                {
+                    _isr |= (byte)bit;
+                }
+            }
 
             return (byte)(_vectorBase + i);
         }
-        return null;
+
+        // Spurious interrupt fallback (IRQ7)
+        return (byte)(_vectorBase + 7);
     }
 }

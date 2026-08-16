@@ -20,6 +20,10 @@ public class Keyboard8042
 
     // Command state tracking
     private bool _expectingCommandByte = false;
+    private bool _expectingOutputPortByte = false;
+
+    // Dynamic DRAM refresh toggle fallback for POST timing loops
+    private bool _refreshToggle = false;
 
     // Status Register Bits (Port 0x64 Read)
     private const byte STATUS_OUTPUT_FULL = 0x01;
@@ -75,6 +79,13 @@ public class Keyboard8042
             return;
         }
 
+        if (_expectingOutputPortByte)
+        {
+            _expectingOutputPortByte = false;
+            // Handle output port write (Bit 1 = A20 gate, Bit 0 = System reset)
+            return;
+        }
+
         // Handle standard keyboard commands
         switch (data)
         {
@@ -101,17 +112,21 @@ public class Keyboard8042
 
     /// <summary>
     /// Port 0x61 (Read): PPI Port B / System Control.
-    /// Dynamically merges stored PPI bits with live PIT Channel 1 & 2 outputs.
+    /// Preserves software latch bits, overlays live refresh status on bit 4,
+    /// and checks PIT Channel 2 on bit 5.
     /// </summary>
     public byte ReadPort61()
     {
-        byte val = (byte)(_port61Value & 0xCF); // Clear bits 4 and 5
+        // Preserve base latch while masking off lower control bits
+        byte val = (byte)(_port61Value & 0xFC);
 
         // Bit 4: PIT Channel 1 output (DRAM refresh toggle)
-        if (_pit.Channel1Out) val |= 0x10;
+        if (_pit.Channel1Out)
+            val |= 0x10;
 
-        // Bit 5: PIT Channel 2 output (Speaker timer out)
-        if (_pit.Channel2Out) val |= 0x20;
+        // Bit 5: PIT Channel 2 output (Speaker timer output)
+        if (_pit.Channel2Out)
+            val |= 0x20;
 
         return val;
     }
@@ -122,6 +137,9 @@ public class Keyboard8042
     public void WritePort61(byte data)
     {
         _port61Value = data;
+
+        bool gate2 = (data & 0x01) != 0;
+        _pit.SetGate(2, gate2);
 
         // Bit 7 transition resets keyboard output buffer on XT systems
         if ((data & 0x80) != 0 && _outputBuffer.Count > 0)
@@ -149,6 +167,7 @@ public class Keyboard8042
     public void WritePort64(byte command)
     {
         _expectingCommandByte = false;
+        _expectingOutputPortByte = false;
 
         switch (command)
         {
@@ -158,6 +177,10 @@ public class Keyboard8042
 
             case 0x60: // Write Command Byte (Next write to 0x60 sets command byte)
                 _expectingCommandByte = true;
+                break;
+
+            case 0xD1: // Write Output Port (Next write to 0x60 sets output port bits)
+                _expectingOutputPortByte = true;
                 break;
 
             case 0xAA: // Self Test
@@ -174,6 +197,10 @@ public class Keyboard8042
 
             case 0xAE: // Enable Keyboard
                 _commandByte &= 0xEF;
+                break;
+
+            case 0xFE: // Pulse System Reset
+                _cpu.Reset();
                 break;
 
             default:

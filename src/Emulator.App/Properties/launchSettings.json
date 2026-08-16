@@ -1,0 +1,11 @@
+{
+  "profiles": {
+    "Emulator.App": {
+      "commandName": "Project",
+      "environmentVariables": {
+        "EMU_TRACE_IO": "0",
+        "EMU_TRACE_IVT08": "1"
+      }
+    }
+  }
+}
